@@ -44,6 +44,8 @@ export default defineConfig({
       workbox: {
         globPatterns: ['**/*.{js,css,html,svg,png,ico,woff2}'],
         navigateFallback: 'index.html',
+        // /fretboard/ は独立した静的アプリなので SPA フォールバックの対象外にする
+        navigateFallbackDenylist: [/\/fretboard\//],
       },
     }),
   ],

@@ -1,0 +1,689 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#4f7cff">
+<title>指板図エディタ</title>
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0; padding: 0; height: 100%;
+    overflow: hidden; overscroll-behavior: none;
+    font-family: -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Noto Sans JP", sans-serif;
+    background: #f6f7fb;
+    -webkit-user-select: none; user-select: none;
+    -webkit-touch-callout: none;
+  }
+  #app {
+    display: flex; flex-direction: column;
+    height: 100dvh;
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+  .bar {
+    display: flex; align-items: center; gap: 5px;
+    padding: 5px 6px; flex-wrap: wrap;
+    background: #fff; border-bottom: 1px solid #e3e6ee;
+  }
+  button, select {
+    font: inherit; font-size: 12.5px;
+    border: 1px solid #ccd2e0; border-radius: 8px;
+    background: #fff; color: #333;
+    padding: 6px 8px; min-height: 36px;
+    touch-action: manipulation;
+  }
+  button:active { background: #eef1f8; }
+  button.active { background: #4f7cff; color: #fff; border-color: #4f7cff; }
+  button:disabled { opacity: .4; }
+  .swatch {
+    width: 30px; min-height: 30px; height: 30px; padding: 0;
+    border-radius: 50%; border: 2px solid #fff; outline: 1px solid #ccd2e0;
+  }
+  .swatch.active { outline: 3px solid #4f7cff; }
+  .chip {
+    width: 38px; height: 38px;
+    border: 1px solid #ccd2e0; border-radius: 8px; background: #fff;
+    touch-action: none; cursor: grab;
+  }
+  .sep { width: 1px; align-self: stretch; background: #e3e6ee; margin: 0 2px; }
+  .spacer { flex: 1; }
+  label.inline { font-size: 12px; color: #667; display: flex; align-items: center; gap: 4px; }
+  #canvasWrap { flex: 1; min-height: 0; position: relative; }
+  #main {
+    position: absolute; inset: 0;
+    touch-action: none;
+  }
+  #ghost {
+    position: fixed; z-index: 99; pointer-events: none;
+    width: 44px; height: 44px; display: none;
+  }
+  #hint {
+    position: absolute; left: 0; right: 0; bottom: 8px;
+    text-align: center; font-size: 11px; color: #99a;
+    pointer-events: none;
+  }
+</style>
+</head>
+<body>
+<div id="app">
+  <div class="bar">
+    <button id="toolPen" class="tool active">✏️ ペン</button>
+    <button id="toolEraser" class="tool">消しゴム</button>
+    <button id="toolObjEraser" class="tool">図形消し</button>
+    <button id="toolMove" class="tool">✋ 移動</button>
+    <div class="sep"></div>
+    <button class="swatch active" data-color="#1b1b1f" style="background:#1b1b1f"></button>
+    <button class="swatch" data-color="#d32f2f" style="background:#d32f2f"></button>
+    <button class="swatch" data-color="#1565c0" style="background:#1565c0"></button>
+    <div class="spacer"></div>
+    <button id="btnUndo">↩︎ 戻す</button>
+  </div>
+  <div class="bar">
+    <canvas class="chip" data-type="circle"></canvas>
+    <canvas class="chip" data-type="fisheye"></canvas>
+    <canvas class="chip" data-type="double"></canvas>
+    <canvas class="chip" data-type="triangle"></canvas>
+    <canvas class="chip" data-type="cross"></canvas>
+    <canvas class="chip" data-type="sqfill"></canvas>
+    <canvas class="chip" data-type="sqopen"></canvas>
+    <div class="sep"></div>
+    <label class="inline">フレット
+      <select id="fretSel"></select>
+    </label>
+    <button id="btnOrient">📱 縦</button>
+    <div class="spacer"></div>
+    <button id="btnSave">💾 保存</button>
+    <button id="btnClear">🗑 全消去</button>
+  </div>
+  <div id="canvasWrap">
+    <canvas id="main"></canvas>
+    <div id="hint">図形はパレットからドラッグして配置（自動でポジションに吸着します）</div>
+  </div>
+</div>
+<div id="ghost"></div>
+<script>
+'use strict';
+(() => {
+  const LS_KEY = 'fretboard-editor-v1';
+  const PEN_W = 0.09;     // 弦間隔に対するペンの太さ
+  const ERASER_W = 0.42;  // ピクセル消しゴムの太さ
+  const STRINGS = 6;
+
+  const $ = s => document.querySelector(s);
+  const canvas = $('#main');
+  const ctx = canvas.getContext('2d');
+  const ink = document.createElement('canvas');   // 手書きレイヤー（ピクセル消しゴム対応のため分離）
+  const inkCtx = ink.getContext('2d');
+  const wrap = $('#canvasWrap');
+  const ghost = $('#ghost');
+
+  let state = { frets: 5, orientation: 'portrait', strokes: [], shapes: [] };
+  // stroke: {mode:'draw'|'erase', color, w, points:[{u,v}]}  (u:フレット方向, v:弦方向の指板座標)
+  // shape:  {type, u, v, color}
+  let tool = 'pen';
+  let color = '#1b1b1f';
+  let undoStack = [];
+  let dpr = 1, cssW = 0, cssH = 0;
+  let active = null;       // 進行中のジェスチャ
+  let cursorPos = null;    // 消しゴムカーソル表示用
+
+  // ---------- 座標系 ----------
+  // 指板座標: u = ナットからのフレット距離 (0=ナット), v = 弦番号 (0=6弦(低音), 5=1弦(高音))
+  function geometry() {
+    const frets = state.frets;
+    const U0 = -1.0, U1 = frets + 0.35, VMIN = -0.75, VMAX = 5.75;
+    const uLen = U1 - U0, vLen = VMAX - VMIN;
+    const W = cssW, H = cssH;
+    let su, sv;
+    if (state.orientation === 'portrait') { sv = W / vLen; su = H / uLen; }
+    else { su = W / uLen; sv = H / vLen; }
+    // フレット間隔と弦間隔の比が極端にならないよう縮小方向のみ調整
+    if (su > 1.9 * sv) su = 1.9 * sv;
+    if (sv > 1.9 * su) sv = 1.9 * su;
+    const bw = state.orientation === 'portrait' ? vLen * sv : uLen * su;
+    const bh = state.orientation === 'portrait' ? uLen * su : vLen * sv;
+    const padX = (W - bw) / 2, padY = (H - bh) / 2;
+    const portrait = state.orientation === 'portrait';
+    return {
+      frets, su, sv, padX, padY, U0, VMIN, VMAX,
+      r: 0.38 * Math.min(su, sv),
+      toXY(u, v) {
+        return portrait
+          ? [padX + (v - VMIN) * sv, padY + (u - U0) * su]
+          : [padX + (u - U0) * su, padY + (VMAX - v) * sv];
+      },
+      toUV(x, y) {
+        return portrait
+          ? [(y - padY) / su + U0, (x - padX) / sv + VMIN]
+          : [(x - padX) / su + U0, VMAX - (y - padY) / sv];
+      },
+    };
+  }
+
+  function snapPoints(frets) {
+    const pts = [];
+    for (let s = 0; s < STRINGS; s++) {
+      pts.push({ u: -0.5, v: s }); // 開放弦位置（ナットの外）
+      for (let f = 1; f <= frets; f++) pts.push({ u: f - 0.5, v: s });
+    }
+    return pts;
+  }
+
+  function snapToNearest(g, x, y) {
+    let best = null, bd = Infinity;
+    for (const p of snapPoints(g.frets)) {
+      const [px, py] = g.toXY(p.u, p.v);
+      const d = (px - x) ** 2 + (py - y) ** 2;
+      if (d < bd) { bd = d; best = p; }
+    }
+    return best;
+  }
+
+  // ---------- 描画 ----------
+  function drawBoard(c, g) {
+    const { frets } = g;
+    const [bx0, by0] = g.toXY(0, 0), [bx1, by1] = g.toXY(frets, 5);
+    c.save();
+    // 指板の下地
+    c.fillStyle = '#faf7f1';
+    c.fillRect(Math.min(bx0, bx1), Math.min(by0, by1), Math.abs(bx1 - bx0), Math.abs(by1 - by0));
+    // ポジションマーク
+    c.fillStyle = '#e6e0d4';
+    const mr = Math.min(g.su, g.sv) * 0.17;
+    for (let f = 1; f <= frets; f++) {
+      const mu = f - 0.5;
+      if ([3, 5, 7, 9, 15].includes(f)) fillDot(c, g, mu, 2.5, mr);
+      else if (f === 12) { fillDot(c, g, mu, 1.5, mr); fillDot(c, g, mu, 3.5, mr); }
+    }
+    // フレット線
+    c.strokeStyle = '#b3ac9c';
+    c.lineWidth = 1.5;
+    for (let f = 1; f <= frets; f++) line(c, g, f, 0, f, 5);
+    // ナット
+    c.strokeStyle = '#40403f';
+    c.lineWidth = Math.max(4, Math.min(g.su, g.sv) * 0.11);
+    line(c, g, 0, 0, 0, 5);
+    // 弦（6弦側を太く）
+    c.strokeStyle = '#6b6b70';
+    for (let s = 0; s < STRINGS; s++) {
+      c.lineWidth = 1 + (STRINGS - 1 - s) * 0.32;
+      line(c, g, -0.02, s, frets + 0.3, s);
+    }
+    // フレット番号
+    c.fillStyle = '#9aa0ad';
+    const fs = Math.max(9, Math.min(g.su, g.sv) * 0.4);
+    c.font = `${fs}px -apple-system, sans-serif`;
+    c.textAlign = 'center'; c.textBaseline = 'middle';
+    for (let f = 1; f <= frets; f++) {
+      const [tx, ty] = g.toXY(f - 0.5, g.VMIN + 0.3);
+      c.fillText(String(f), tx, ty);
+    }
+    c.restore();
+  }
+
+  function line(c, g, u1, v1, u2, v2) {
+    const [x1, y1] = g.toXY(u1, v1), [x2, y2] = g.toXY(u2, v2);
+    c.beginPath(); c.moveTo(x1, y1); c.lineTo(x2, y2); c.stroke();
+  }
+  function fillDot(c, g, u, v, r) {
+    const [x, y] = g.toXY(u, v);
+    c.beginPath(); c.arc(x, y, r, 0, Math.PI * 2); c.fill();
+  }
+
+  function drawShape(c, type, x, y, r, col) {
+    c.save();
+    c.strokeStyle = col; c.fillStyle = col;
+    c.lineWidth = Math.max(2, r * 0.2);
+    c.lineCap = 'round'; c.lineJoin = 'round';
+    switch (type) {
+      case 'circle':
+        c.beginPath(); c.arc(x, y, r * 0.82, 0, Math.PI * 2); c.stroke(); break;
+      case 'fisheye':
+        c.beginPath(); c.arc(x, y, r * 0.82, 0, Math.PI * 2); c.stroke();
+        c.beginPath(); c.arc(x, y, r * 0.4, 0, Math.PI * 2); c.fill(); break;
+      case 'double':
+        c.beginPath(); c.arc(x, y, r * 0.88, 0, Math.PI * 2); c.stroke();
+        c.beginPath(); c.arc(x, y, r * 0.46, 0, Math.PI * 2); c.stroke(); break;
+      case 'triangle':
+        c.beginPath();
+        c.moveTo(x, y - r * 0.92);
+        c.lineTo(x - r * 0.88, y + r * 0.66);
+        c.lineTo(x + r * 0.88, y + r * 0.66);
+        c.closePath(); c.stroke(); break;
+      case 'cross':
+        c.lineWidth = Math.max(2.5, r * 0.26);
+        c.beginPath();
+        c.moveTo(x - r * 0.66, y - r * 0.66); c.lineTo(x + r * 0.66, y + r * 0.66);
+        c.moveTo(x + r * 0.66, y - r * 0.66); c.lineTo(x - r * 0.66, y + r * 0.66);
+        c.stroke(); break;
+      case 'sqfill':
+        c.fillRect(x - r * 0.7, y - r * 0.7, r * 1.4, r * 1.4); break;
+      case 'sqopen':
+        c.strokeRect(x - r * 0.7, y - r * 0.7, r * 1.4, r * 1.4); break;
+    }
+    c.restore();
+  }
+
+  // fromIdx を指定すると points[fromIdx-1] からの差分セグメントのみ描く
+  function drawStrokePath(c, g, s, fromIdx) {
+    c.save();
+    c.globalCompositeOperation = s.mode === 'erase' ? 'destination-out' : 'source-over';
+    const lw = Math.max(1.5, s.w * g.sv);
+    const pts = s.points;
+    if (pts.length === 1) {
+      const [x, y] = g.toXY(pts[0].u, pts[0].v);
+      c.fillStyle = s.color;
+      c.beginPath(); c.arc(x, y, lw / 2, 0, Math.PI * 2); c.fill();
+      c.restore();
+      return;
+    }
+    c.strokeStyle = s.color; c.lineWidth = lw;
+    c.lineCap = 'round'; c.lineJoin = 'round';
+    const start = Math.max(0, (fromIdx ?? 1) - 1);
+    c.beginPath();
+    let [x, y] = g.toXY(pts[start].u, pts[start].v);
+    c.moveTo(x, y);
+    for (let i = start + 1; i < pts.length; i++) {
+      [x, y] = g.toXY(pts[i].u, pts[i].v);
+      c.lineTo(x, y);
+    }
+    c.stroke();
+    c.restore();
+  }
+
+  function redrawInk() {
+    inkCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    inkCtx.clearRect(0, 0, cssW, cssH);
+    const g = geometry();
+    for (const s of state.strokes) drawStrokePath(inkCtx, g, s);
+  }
+
+  function render() {
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, cssW, cssH);
+    const g = geometry();
+    drawBoard(ctx, g);
+    for (const sh of state.shapes) {
+      if (sh.u > g.frets + 0.01) continue; // フレット数を減らしたら範囲外はいったん非表示
+      const [x, y] = g.toXY(sh.u, sh.v);
+      drawShape(ctx, sh.type, x, y, g.r, sh.color || '#1b1b1f');
+    }
+    ctx.drawImage(ink, 0, 0, cssW, cssH);
+    if (cursorPos) {
+      ctx.save();
+      ctx.strokeStyle = '#4f7cff'; ctx.lineWidth = 1.5; ctx.setLineDash([4, 4]);
+      ctx.beginPath();
+      ctx.arc(cursorPos.x, cursorPos.y, cursorPos.r, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  // ---------- 保存 / 復元 / Undo ----------
+  let saveTimer = null;
+  function persist() {
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => {
+      try { localStorage.setItem(LS_KEY, JSON.stringify(state)); } catch (_) {}
+    }, 250);
+  }
+  function restore() {
+    try {
+      const raw = localStorage.getItem(LS_KEY);
+      if (!raw) return;
+      const o = JSON.parse(raw);
+      if (o && Array.isArray(o.strokes) && Array.isArray(o.shapes)) {
+        state = {
+          frets: Math.min(15, Math.max(3, o.frets | 0 || 5)),
+          orientation: o.orientation === 'landscape' ? 'landscape' : 'portrait',
+          strokes: o.strokes, shapes: o.shapes,
+        };
+      }
+    } catch (_) {}
+  }
+  function snapshot() { return JSON.stringify({ strokes: state.strokes, shapes: state.shapes }); }
+  function pushUndo(snap) {
+    undoStack.push(snap ?? snapshot());
+    if (undoStack.length > 60) undoStack.shift();
+    updateUndoBtn();
+  }
+  function undo() {
+    const s = undoStack.pop();
+    if (!s) return;
+    const o = JSON.parse(s);
+    state.strokes = o.strokes; state.shapes = o.shapes;
+    redrawInk(); render(); persist(); updateUndoBtn();
+  }
+  function updateUndoBtn() { $('#btnUndo').disabled = undoStack.length === 0; }
+
+  // ---------- ヒットテスト ----------
+  function distToSegment(px, py, x1, y1, x2, y2) {
+    const dx = x2 - x1, dy = y2 - y1;
+    const len2 = dx * dx + dy * dy;
+    let t = len2 ? ((px - x1) * dx + (py - y1) * dy) / len2 : 0;
+    t = Math.max(0, Math.min(1, t));
+    const qx = x1 + t * dx, qy = y1 + t * dy;
+    return Math.hypot(px - qx, py - qy);
+  }
+
+  function hitShapeIndex(g, x, y, radius) {
+    let best = -1, bd = Infinity;
+    state.shapes.forEach((sh, i) => {
+      if (sh.u > g.frets + 0.01) return;
+      const [sx, sy] = g.toXY(sh.u, sh.v);
+      const d = Math.hypot(sx - x, sy - y);
+      if (d < radius && d < bd) { bd = d; best = i; }
+    });
+    return best;
+  }
+
+  function objEraseAt(x, y) {
+    const g = geometry();
+    const R = Math.max(16, g.r * 0.9);
+    let removed = false;
+    // 図形
+    for (let i = state.shapes.length - 1; i >= 0; i--) {
+      const sh = state.shapes[i];
+      if (sh.u > g.frets + 0.01) continue;
+      const [sx, sy] = g.toXY(sh.u, sh.v);
+      if (Math.hypot(sx - x, sy - y) < R) { state.shapes.splice(i, 1); removed = true; }
+    }
+    // 手書きストローク（ストローク単位でまるごと削除）
+    for (let i = state.strokes.length - 1; i >= 0; i--) {
+      const s = state.strokes[i];
+      const lw = Math.max(1.5, s.w * g.sv) / 2 + 10;
+      const pts = s.points;
+      let hit = false;
+      if (pts.length === 1) {
+        const [px, py] = g.toXY(pts[0].u, pts[0].v);
+        hit = Math.hypot(px - x, py - y) < lw;
+      } else {
+        for (let j = 1; j < pts.length && !hit; j++) {
+          const [x1, y1] = g.toXY(pts[j - 1].u, pts[j - 1].v);
+          const [x2, y2] = g.toXY(pts[j].u, pts[j].v);
+          if (distToSegment(x, y, x1, y1, x2, y2) < lw) hit = true;
+        }
+      }
+      if (hit) { state.strokes.splice(i, 1); removed = true; }
+    }
+    if (removed) {
+      if (active && !active.undoPushed) { pushUndo(active.snap); active.undoPushed = true; }
+      redrawInk(); render(); persist();
+    }
+    return removed;
+  }
+
+  // ---------- キャンバスのポインタ操作 ----------
+  function localPos(e) {
+    const rect = canvas.getBoundingClientRect();
+    return { x: e.clientX - rect.left, y: e.clientY - rect.top };
+  }
+
+  canvas.addEventListener('pointerdown', e => {
+    if (active) return;
+    e.preventDefault();
+    canvas.setPointerCapture(e.pointerId);
+    const g = geometry();
+    const p = localPos(e);
+    if (tool === 'pen' || tool === 'eraser') {
+      pushUndo();
+      const [u, v] = g.toUV(p.x, p.y);
+      const s = {
+        mode: tool === 'eraser' ? 'erase' : 'draw',
+        color,
+        w: tool === 'eraser' ? ERASER_W : PEN_W,
+        points: [{ u, v }],
+      };
+      state.strokes.push(s);
+      active = { id: e.pointerId, kind: 'stroke', s };
+      inkCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      drawStrokePath(inkCtx, g, s);
+      if (tool === 'eraser') cursorPos = { x: p.x, y: p.y, r: Math.max(1.5, ERASER_W * g.sv) / 2 };
+      render();
+    } else if (tool === 'objerase') {
+      active = { id: e.pointerId, kind: 'objerase', snap: snapshot(), undoPushed: false };
+      cursorPos = { x: p.x, y: p.y, r: Math.max(16, g.r * 0.9) };
+      objEraseAt(p.x, p.y);
+      render();
+    } else if (tool === 'move') {
+      const idx = hitShapeIndex(g, p.x, p.y, g.r * 1.5);
+      if (idx >= 0) {
+        pushUndo();
+        active = { id: e.pointerId, kind: 'move', idx };
+      }
+    }
+  });
+
+  canvas.addEventListener('pointermove', e => {
+    if (!active || e.pointerId !== active.id) return;
+    e.preventDefault();
+    const g = geometry();
+    const events = e.getCoalescedEvents ? e.getCoalescedEvents() : [e];
+    if (active.kind === 'stroke') {
+      const s = active.s;
+      inkCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      for (const ev of events) {
+        const p = localPos(ev);
+        const [u, v] = g.toUV(p.x, p.y);
+        const last = s.points[s.points.length - 1];
+        const [lx, ly] = g.toXY(last.u, last.v);
+        if (Math.hypot(p.x - lx, p.y - ly) < 1.2) continue;
+        s.points.push({ u, v });
+        drawStrokePath(inkCtx, g, s, s.points.length - 1);
+      }
+      const p = localPos(e);
+      if (s.mode === 'erase') cursorPos = { x: p.x, y: p.y, r: Math.max(1.5, s.w * g.sv) / 2 };
+      render();
+    } else if (active.kind === 'objerase') {
+      for (const ev of events) {
+        const p = localPos(ev);
+        objEraseAt(p.x, p.y);
+      }
+      const p = localPos(e);
+      cursorPos = { x: p.x, y: p.y, r: Math.max(16, g.r * 0.9) };
+      render();
+    } else if (active.kind === 'move') {
+      const p = localPos(e);
+      const sp = snapToNearest(g, p.x, p.y);
+      const sh = state.shapes[active.idx];
+      sh.u = sp.u; sh.v = sp.v;
+      render();
+    }
+  });
+
+  function endGesture(e) {
+    if (!active || e.pointerId !== active.id) return;
+    if (active.kind === 'stroke') {
+      redrawInk();
+    } else if (active.kind === 'objerase') {
+      if (!active.undoPushed) updateUndoBtn();
+    } else if (active.kind === 'move') {
+      // 同じ位置の既存図形と重なったら古い方を削除
+      const sh = state.shapes[active.idx];
+      for (let i = state.shapes.length - 1; i >= 0; i--) {
+        if (i !== active.idx && state.shapes[i].u === sh.u && state.shapes[i].v === sh.v) {
+          state.shapes.splice(i, 1);
+        }
+      }
+    }
+    active = null; cursorPos = null;
+    render(); persist();
+  }
+  canvas.addEventListener('pointerup', endGesture);
+  canvas.addEventListener('pointercancel', endGesture);
+  canvas.addEventListener('contextmenu', e => e.preventDefault());
+
+  // ---------- 図形パレットのドラッグ ----------
+  let dragChip = null;
+  document.querySelectorAll('.chip').forEach(chip => {
+    chip.addEventListener('pointerdown', e => {
+      if (dragChip) return;
+      e.preventDefault();
+      chip.setPointerCapture(e.pointerId);
+      dragChip = { id: e.pointerId, type: chip.dataset.type };
+      ghost.innerHTML = '';
+      const gc = document.createElement('canvas');
+      gc.width = 44 * dpr; gc.height = 44 * dpr;
+      gc.style.width = '44px'; gc.style.height = '44px';
+      const c = gc.getContext('2d');
+      c.scale(dpr, dpr);
+      drawShape(c, dragChip.type, 22, 22, 16, color);
+      ghost.appendChild(gc);
+      ghost.style.display = 'block';
+      moveGhost(e);
+    });
+    chip.addEventListener('pointermove', e => {
+      if (!dragChip || e.pointerId !== dragChip.id) return;
+      e.preventDefault();
+      moveGhost(e);
+    });
+    const drop = e => {
+      if (!dragChip || e.pointerId !== dragChip.id) return;
+      ghost.style.display = 'none';
+      const rect = canvas.getBoundingClientRect();
+      const x = e.clientX - rect.left, y = e.clientY - rect.top;
+      if (e.type === 'pointerup' && x >= 0 && y >= 0 && x <= rect.width && y <= rect.height) {
+        const g = geometry();
+        const sp = snapToNearest(g, x, y);
+        pushUndo();
+        // 同じ位置の既存図形は置き換え
+        for (let i = state.shapes.length - 1; i >= 0; i--) {
+          if (state.shapes[i].u === sp.u && state.shapes[i].v === sp.v) state.shapes.splice(i, 1);
+        }
+        state.shapes.push({ type: dragChip.type, u: sp.u, v: sp.v, color });
+        render(); persist();
+      }
+      dragChip = null;
+    };
+    chip.addEventListener('pointerup', drop);
+    chip.addEventListener('pointercancel', drop);
+  });
+  function moveGhost(e) {
+    ghost.style.left = (e.clientX - 22) + 'px';
+    ghost.style.top = (e.clientY - 50) + 'px'; // 指で隠れないよう少し上に表示
+  }
+
+  // ---------- 画像として保存 ----------
+  function saveImage() {
+    const scale = 2;
+    const ec = document.createElement('canvas');
+    ec.width = Math.round(cssW * scale); ec.height = Math.round(cssH * scale);
+    const c = ec.getContext('2d');
+    c.scale(scale, scale);
+    c.fillStyle = '#ffffff';
+    c.fillRect(0, 0, cssW, cssH);
+    const g = geometry();
+    drawBoard(c, g);
+    for (const sh of state.shapes) {
+      if (sh.u > g.frets + 0.01) continue;
+      const [x, y] = g.toXY(sh.u, sh.v);
+      drawShape(c, sh.type, x, y, g.r, sh.color || '#1b1b1f');
+    }
+    // 手書きは消しゴム(destination-out)があるため別キャンバスに描いて合成
+    const ic = document.createElement('canvas');
+    ic.width = ec.width; ic.height = ec.height;
+    const icx = ic.getContext('2d');
+    icx.scale(scale, scale);
+    for (const s of state.strokes) drawStrokePath(icx, g, s);
+    c.drawImage(ic, 0, 0, cssW, cssH);
+    ec.toBlob(blob => {
+      if (!blob) return;
+      const d = new Date();
+      const pad = n => String(n).padStart(2, '0');
+      const name = `fretboard-${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}.png`;
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = name;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+    }, 'image/png');
+  }
+
+  // ---------- UI 配線 ----------
+  const toolButtons = { pen: $('#toolPen'), eraser: $('#toolEraser'), objerase: $('#toolObjEraser'), move: $('#toolMove') };
+  for (const [name, btn] of Object.entries(toolButtons)) {
+    btn.addEventListener('click', () => {
+      tool = name;
+      for (const b of Object.values(toolButtons)) b.classList.remove('active');
+      btn.classList.add('active');
+    });
+  }
+  document.querySelectorAll('.swatch').forEach(sw => {
+    sw.addEventListener('click', () => {
+      color = sw.dataset.color;
+      document.querySelectorAll('.swatch').forEach(s => s.classList.remove('active'));
+      sw.classList.add('active');
+      drawChips();
+    });
+  });
+
+  const fretSel = $('#fretSel');
+  for (let f = 3; f <= 15; f++) {
+    const op = document.createElement('option');
+    op.value = f; op.textContent = f;
+    fretSel.appendChild(op);
+  }
+  fretSel.addEventListener('change', () => {
+    state.frets = +fretSel.value;
+    redrawInk(); render(); persist();
+  });
+
+  const btnOrient = $('#btnOrient');
+  function updateOrientBtn() {
+    btnOrient.textContent = state.orientation === 'portrait' ? '📱 縦' : '📱 横';
+  }
+  btnOrient.addEventListener('click', () => {
+    state.orientation = state.orientation === 'portrait' ? 'landscape' : 'portrait';
+    updateOrientBtn();
+    redrawInk(); render(); persist();
+  });
+
+  $('#btnUndo').addEventListener('click', undo);
+  $('#btnSave').addEventListener('click', saveImage);
+  $('#btnClear').addEventListener('click', () => {
+    if (!state.strokes.length && !state.shapes.length) return;
+    if (!confirm('手書きと図形をすべて消去します。よろしいですか？')) return;
+    pushUndo();
+    state.strokes = []; state.shapes = [];
+    redrawInk(); render(); persist();
+  });
+
+  function drawChips() {
+    document.querySelectorAll('.chip').forEach(chip => {
+      const size = 38;
+      chip.width = size * dpr; chip.height = size * dpr;
+      const c = chip.getContext('2d');
+      c.setTransform(dpr, 0, 0, dpr, 0, 0);
+      c.clearRect(0, 0, size, size);
+      drawShape(c, chip.dataset.type, size / 2, size / 2, 13, color);
+    });
+  }
+
+  // ---------- リサイズ ----------
+  function resize() {
+    const w = wrap.clientWidth, h = wrap.clientHeight;
+    if (!w || !h) return;
+    cssW = w; cssH = h;
+    dpr = Math.min(2.5, window.devicePixelRatio || 1);
+    canvas.width = Math.round(cssW * dpr); canvas.height = Math.round(cssH * dpr);
+    canvas.style.width = cssW + 'px'; canvas.style.height = cssH + 'px';
+    ink.width = canvas.width; ink.height = canvas.height;
+    drawChips();
+    redrawInk(); render();
+  }
+  new ResizeObserver(resize).observe(wrap);
+  window.addEventListener('orientationchange', () => setTimeout(resize, 150));
+
+  // ---------- 初期化 ----------
+  restore();
+  fretSel.value = state.frets;
+  updateOrientBtn();
+  updateUndoBtn();
+  resize();
+})();
+</script>
+</body>
+</html>
